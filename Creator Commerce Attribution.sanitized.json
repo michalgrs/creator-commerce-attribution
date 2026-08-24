@@ -1,0 +1,475 @@
+{
+  "name": "Creator Commerce Attribution",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "replace-with-unique-webhook-path",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "name": "Odbierz zdarzenie zamówienia"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const body = $input.item.json.body ?? {};\n\nconst eventId = String(body.event_id ?? '').trim();\nconst eventType = String(body.event_type ?? '').trim().toUpperCase();\nconst orderId = String(body.order_id ?? '').trim();\nconst orderDateUtc = String(body.order_date_utc ?? '').trim();\nconst promoCode = String(body.promo_code ?? '').trim().toUpperCase();\nconst commissionBase = Number(body.commission_base_pln);\nconst currency = String(body.currency ?? '').trim().toUpperCase();\n\nconst issues = [];\n\nif (!eventId) issues.push('Brak event_id');\nif (!['ORDER_PAID', 'ORDER_REFUNDED'].includes(eventType)) {\n  issues.push('Nieobsługiwany event_type');\n}\nif (!orderId) issues.push('Brak order_id');\nif (Number.isNaN(Date.parse(orderDateUtc))) issues.push('Nieprawidłowa data zdarzenia');\nif (!Number.isFinite(commissionBase) || commissionBase <= 0) {\n  issues.push('Nieprawidłowa wartość commission_base_pln');\n}\nif (currency !== 'PLN') issues.push('Obsługiwana jest tylko waluta PLN');\n\nreturn {\n  json: {\n    event_id: eventId,\n    event_type: eventType,\n    order_id: orderId,\n    order_date_utc: orderDateUtc,\n    promo_code: promoCode || null,\n    commission_base_pln: commissionBase,\n    currency,\n    is_valid: issues.length === 0,\n    validation_issues: issues,\n  },\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ],
+      "name": "Waliduj i normalizuj zdarzenie"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_GOOGLE_SHEETS_DOCUMENT_ID",
+          "mode": "list"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "REPLACE_WITH_CONFIG_SHEET_NAME",
+          "mode": "list"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        448,
+        0
+      ],
+      "name": "Pobierz konfigurację kodów"
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $items('Waliduj i normalizuj zdarzenie')[0].json;\nconst mappings = $input.all().map((item) => item.json);\n\nconst roundMoney = (value) => Math.round((value + Number.EPSILON) * 100) / 100;\nconst eventDate = new Date(event.order_date_utc);\n\nconst result = {\n  ...event,\n  creator_id: null,\n  creator_name: null,\n  campaign_id: null,\n  code_type: null,\n  mapping_status: null,\n  commission_rate_pct: 0,\n  commission_delta_pln: 0,\n  requires_exception: false,\n  exception_type: null,\n  exception_message: null,\n};\n\nif (!event.is_valid) {\n  result.mapping_status = 'INVALID_EVENT';\n  result.requires_exception = true;\n  result.exception_type = 'INVALID_EVENT_DATA';\n  result.exception_message = event.validation_issues.join('; ');\n} else if (!event.promo_code) {\n  result.mapping_status = 'UNATTRIBUTED_NO_CODE';\n} else {\n  const mapping = mappings.find(\n    (item) => String(item.promo_code ?? '').trim().toUpperCase() === event.promo_code,\n  );\n\n  if (!mapping) {\n    result.mapping_status = 'NEEDS_MAPPING';\n    result.requires_exception = true;\n    result.exception_type = 'UNKNOWN_PROMO_CODE';\n    result.exception_message =\n      'Kod został użyty w zamówieniu, ale nie istnieje w konfiguracji przypisania.';\n  } else {\n    const activeFrom = new Date(`${mapping.active_from}T00:00:00Z`);\n    const activeTo = new Date(`${mapping.active_to}T23:59:59.999Z`);\n    const isActive =\n      mapping.status === 'ACTIVE' &&\n      eventDate >= activeFrom &&\n      eventDate <= activeTo;\n\n    result.code_type = mapping.code_type;\n    result.creator_id = mapping.creator_id || null;\n    result.creator_name = mapping.creator_name || null;\n    result.campaign_id = mapping.campaign_id || null;\n    result.commission_rate_pct = Number(mapping.commission_rate_pct || 0);\n\n    if (!isActive) {\n      result.mapping_status = 'INACTIVE_CODE';\n      result.requires_exception = true;\n      result.exception_type = 'INACTIVE_PROMO_CODE';\n      result.exception_message =\n        'Kod istnieje w konfiguracji, ale jest nieaktywny lub poza okresem obowiązywania.';\n    } else if (mapping.code_type === 'GENERIC') {\n      result.mapping_status = 'GENERIC_CODE';\n    } else {\n      result.mapping_status = 'ATTRIBUTED';\n\n      const direction = event.event_type === 'ORDER_REFUNDED' ? -1 : 1;\n      result.commission_delta_pln = roundMoney(\n        event.commission_base_pln *\n          (result.commission_rate_pct / 100) *\n          direction,\n      );\n    }\n  }\n}\n\nreturn [{ json: result }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        0
+      ],
+      "name": "Przypisz sprzedaż i nalicz prowizję"
+    },
+    {
+      "parameters": {
+        "jsCode": "return {\n  json: {\n    event_id: $json.event_id,\n    event_type: $json.event_type,\n    order_id: $json.order_id,\n    order_date_utc: $json.order_date_utc,\n    promo_code: $json.promo_code,\n    creator_id: $json.creator_id,\n    creator_name: $json.creator_name,\n    campaign_id: $json.campaign_id,\n    mapping_status: $json.mapping_status,\n    commission_rate_pct: $json.commission_rate_pct,\n    commission_base_pln: $json.commission_base_pln,\n    commission_delta_pln: $json.commission_delta_pln,\n    currency: $json.currency,\n  },\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        -96
+      ],
+      "name": "Przygotuj wpis do rejestru"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_GOOGLE_SHEETS_DOCUMENT_ID",
+          "mode": "list"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEDGER_SHEET_NAME",
+          "mode": "list"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "event_id"
+          ],
+          "schema": [
+            {
+              "id": "event_id",
+              "displayName": "event_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "event_type",
+              "displayName": "event_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "order_id",
+              "displayName": "order_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "order_date_utc",
+              "displayName": "order_date_utc",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "promo_code",
+              "displayName": "promo_code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "creator_id",
+              "displayName": "creator_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "creator_name",
+              "displayName": "creator_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "campaign_id",
+              "displayName": "campaign_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "mapping_status",
+              "displayName": "mapping_status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "commission_rate_pct",
+              "displayName": "commission_rate_pct",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "commission_base_pln",
+              "displayName": "commission_base_pln",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "commission_delta_pln",
+              "displayName": "commission_delta_pln",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "currency",
+              "displayName": "currency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "exception_message",
+              "displayName": "exception_message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1088,
+        -96
+      ],
+      "name": "Zapisz zdarzenie w rejestrze"
+    },
+    {
+      "parameters": {
+        "jsCode": "const event = $input.first().json;\n\nif (!event.requires_exception) {\n  return [];\n}\n\nconst priority =\n  event.exception_type === 'INVALID_EVENT_DATA' ? 'HIGH' : 'MEDIUM';\n\nreturn [\n  {\n    json: {\n      exception_key: `${event.event_id}_${event.exception_type}`,\n      event_id: event.event_id,\n      order_id: event.order_id,\n      promo_code: event.promo_code,\n      exception_type: event.exception_type,\n      priority,\n      message: event.exception_message,\n      status: 'OPEN',\n      detected_at_utc: new Date().toISOString(),\n    },\n  },\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        80
+      ],
+      "name": "Przygotuj wpis wyjątku"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_GOOGLE_SHEETS_DOCUMENT_ID",
+          "mode": "list"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "REPLACE_WITH_LEDGER_SHEET_NAME",
+          "mode": "list"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "exception_key"
+          ],
+          "schema": [
+            {
+              "id": "exception_key",
+              "displayName": "exception_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "event_id",
+              "displayName": "event_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "order_id",
+              "displayName": "order_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "promo_code",
+              "displayName": "promo_code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "exception_type",
+              "displayName": "exception_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "priority",
+              "displayName": "priority",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "message",
+              "displayName": "message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "detected_at_utc",
+              "displayName": "detected_at_utc",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1088,
+        80
+      ],
+      "name": "Zapisz wyjątek do rejestru"
+    },
+    {
+      "parameters": {
+        "content": "Obsługa zdarzeń i atrybucja\nWebhook, walidacja danych, weryfikacja kodu oraz naliczenie prowizji",
+        "height": 304,
+        "width": 864,
+        "color": 5
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        -48,
+        -112
+      ],
+      "typeVersion": 1,
+      "name": "Sticky Note"
+    },
+    {
+      "parameters": {
+        "content": "Rejestr i wyjątki\nIdempotentny zapis zdarzeń oraz osobna ścieżka dla wyjątków",
+        "height": 448,
+        "width": 448,
+        "color": "#652F51"
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        848,
+        -192
+      ],
+      "typeVersion": 1,
+      "name": "Sticky Note1"
+    }
+  ],
+  "connections": {
+    "Odbierz zdarzenie zamówienia": {
+      "main": [
+        [
+          {
+            "node": "Waliduj i normalizuj zdarzenie",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Waliduj i normalizuj zdarzenie": {
+      "main": [
+        [
+          {
+            "node": "Pobierz konfigurację kodów",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pobierz konfigurację kodów": {
+      "main": [
+        [
+          {
+            "node": "Przypisz sprzedaż i nalicz prowizję",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Przypisz sprzedaż i nalicz prowizję": {
+      "main": [
+        [
+          {
+            "node": "Przygotuj wpis do rejestru",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Przygotuj wpis wyjątku",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Przygotuj wpis do rejestru": {
+      "main": [
+        [
+          {
+            "node": "Zapisz zdarzenie w rejestrze",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Przygotuj wpis wyjątku": {
+      "main": [
+        [
+          {
+            "node": "Zapisz wyjątek do rejestru",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  }
+}
